@@ -10,6 +10,7 @@
 
 #include <sys/system_properties.h>
 #include "radv_cmd_buffer.h"
+#include "ac_xclipse_task.h"
 #include "meta/radv_meta.h"
 #include "radv_logcat.h"
 #include "ac_xclipse_log.h"
@@ -16057,6 +16058,10 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
    uint32_t start[3], end[3];
    const uint32_t n = indirect_va ? 0 : radv_xclipse_task_tile(grid, max_entries, first, start, end);
 
+   const bool split = radv_x940_mesh_records_split(cmd_buffer, indirect_va ? max_entries : n,
+                                                    indirect_va ? count_va : 0);
+   const uint32_t ring_arg = ((0u - first) & max_entries) | (split ? AC_XCLIPSE_TASK_SPLIT : 0);
+
    /* Mesh shaders of an earlier draw may still read the payload ring. */
    cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS;
    radv_emit_cache_flush(cmd_buffer, false);
@@ -16066,7 +16071,7 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
    {
       radeon_begin(cs);
       if (ring_entry_loc)
-         radeon_set_sh_reg(ring_entry_loc, (0u - first) & max_entries);
+         radeon_set_sh_reg(ring_entry_loc, ring_arg);
       if (draw_id_loc)
          radeon_set_sh_reg(draw_id_loc, draw_id);
       radeon_end();
@@ -16131,7 +16136,7 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
    }
 
    const uint32_t ring_entry_reg = radv_get_user_sgpr(mesh_shader, AC_UD_TASK_RING_ENTRY);
-   if (radv_x940_mesh_records_split(cmd_buffer, indirect_va ? max_entries : n, indirect_va ? count_va : 0))
+   if (split)
       radv_x940_emit_mesh_records(cmd_buffer, draw_ring_va, n, ring_entry_reg);
    else
       radv_xclipse_emit_mesh_draw_indirect(cmd_buffer, draw_ring_va, indirect_va ? max_entries : n,
