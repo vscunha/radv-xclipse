@@ -16051,6 +16051,9 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
    struct radv_cmd_stream *cs = cmd_buffer->cs;
    uint32_t initiator = device->dispatch_initiator | S_00B800_CS_W32_EN(task_shader->info.wave_size == 32);
 
+   /* Like regular compute on the graphics queue, use the active SET_PREDICATION
+    * state. Predicating only the consumer leaks task shader side effects. */
+   const bool predicating = cmd_buffer->state.cond_render.enabled;
    uint32_t start[3], end[3];
    const uint32_t n = indirect_va ? 0 : radv_xclipse_task_tile(grid, max_entries, first, start, end);
 
@@ -16085,7 +16088,7 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
       radeon_emit(1);
       radeon_emit(indirect_va);
       radeon_emit(indirect_va >> 32);
-      radeon_emit(PKT3(PKT3_DISPATCH_INDIRECT, 1, 0) | PKT3_SHADER_TYPE_S(1));
+      radeon_emit(PKT3(PKT3_DISPATCH_INDIRECT, 1, predicating) | PKT3_SHADER_TYPE_S(1));
       radeon_emit(0);
       radeon_emit(initiator | S_00B800_FORCE_START_AT_000(1));
       radeon_end();
@@ -16107,7 +16110,7 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
          initiator |= S_00B800_FORCE_START_AT_000(1);
       }
 
-      radeon_emit(PKT3(PKT3_DISPATCH_DIRECT, 3, 0) | PKT3_SHADER_TYPE_S(1));
+      radeon_emit(PKT3(PKT3_DISPATCH_DIRECT, 3, predicating) | PKT3_SHADER_TYPE_S(1));
       radeon_emit(end[0]);
       radeon_emit(end[1]);
       radeon_emit(end[2]);
