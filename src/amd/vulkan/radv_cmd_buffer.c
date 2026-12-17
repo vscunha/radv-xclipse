@@ -15945,8 +15945,9 @@ radv_x940_emit_mesh_records(struct radv_cmd_buffer *cmd_buffer, uint64_t data_va
 /* Convert the application's commands. Returns the address of the 16-byte records. */
 static uint64_t
 radv_xclipse_convert_draw_mesh_tasks(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info,
-                                     uint32_t max_count, bool task)
+                                     uint32_t draw_base, bool task)
 {
+   const uint32_t max_count = info->count;
    unsigned offset;
 
    if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, max_count * 16, 16, &offset, NULL)) {
@@ -15957,8 +15958,8 @@ radv_xclipse_convert_draw_mesh_tasks(struct radv_cmd_buffer *cmd_buffer, const s
    const uint64_t dst_va = radv_buffer_get_va(cmd_buffer->upload.upload_bo) + offset;
 
    radv_xclipse_convert_mesh_tasks(cmd_buffer, info->indirect_va, info->stride, info->count_va, max_count, task,
-                                   dst_va);
-   return dst_va;
+                                   dst_va, draw_base);
+   return vk_command_buffer_has_error(&cmd_buffer->vk) ? 0 : dst_va;
 }
 
 static void
@@ -16141,7 +16142,7 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
 
 static void
 radv_xclipse_emit_task_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info, uint32_t x,
-                            uint32_t y, uint32_t z)
+                            uint32_t y, uint32_t z, uint32_t draw_base)
 {
    const uint32_t grid[3] = {x, y, z};
 
@@ -16149,7 +16150,8 @@ radv_xclipse_emit_task_draw(struct radv_cmd_buffer *cmd_buffer, const struct rad
 
    if (info->indirect_va) {
       for (uint32_t i = 0; i < info->count; i++)
-         radv_xclipse_emit_task_dispatch_draw(cmd_buffer, grid, 0, info->indirect_va + (uint64_t)i * info->stride, i);
+         radv_xclipse_emit_task_dispatch_draw(cmd_buffer, grid, 0, info->indirect_va + (uint64_t)i * info->stride,
+                                              draw_base + i);
    } else {
       const uint32_t total = x * y * z;
       for (uint32_t first = 0; first < total;)
@@ -16164,52 +16166,58 @@ radv_xclipse_emit_task_draw(struct radv_cmd_buffer *cmd_buffer, const struct rad
    cmd_buffer->state.dirty |= RADV_CMD_DIRTY_COMPUTE_PIPELINE | RADV_CMD_DIRTY_RAY_TRACING_PIPELINE;
 }
 
-#define RADV_XCLIPSE_MAX_TASK_DRAWS 64
-#define RADV_XCLIPSE_MAX_MESH_DRAWS 16384
-
+/* A batch bounds upload size, not the number of API draws. The CP restarts
+ * DrawIndex at zero for each MULTI, so explicitly supply it on later batches
+ * when a mesh-only shader actually reads it. */
 static void
-radv_xclipse_draw_mesh_tasks_indirect(struct radv_cmd_buffer *cmd_buffer, struct radv_draw_info *info)
+radv_xclipse_draw_mesh_tasks_indirect(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info)
 {
    const bool has_task = radv_cmdbuf_has_stage(cmd_buffer, MESA_SHADER_TASK);
+   const uint32_t batch_size = 16384;
 
-   if (!info->count)
-      return;
+   for (uint32_t base = 0; base < info->count;) {
+      struct radv_draw_info batch = *info;
+      batch.count = MIN2(info->count - base, batch_size);
+      batch.indirect_va += (uint64_t)base * info->stride;
 
-   if (has_task) {
-      info->count = MIN2(info->count, RADV_XCLIPSE_MAX_TASK_DRAWS);
-
-      if (info->count_va) {
-         /* Entries past the count become empty dispatches. */
-         info->indirect_va = radv_xclipse_convert_draw_mesh_tasks(cmd_buffer, info, info->count, true);
-         info->stride = 16;
-         info->count_va = 0;
+      if (!has_task || info->count_va) {
+         /* The conversion zeroes commands beyond the global count. Do not
+          * apply the unadjusted count a second time at the CP. */
+         batch.indirect_va = radv_xclipse_convert_draw_mesh_tasks(cmd_buffer, &batch, base, has_task);
+         if (!batch.indirect_va)
+            return;
+         batch.stride = 16;
+         batch.count_va = 0;
       }
-   } else {
-      info->count = MIN2(info->count, RADV_XCLIPSE_MAX_MESH_DRAWS);
-      info->indirect_va = radv_xclipse_convert_draw_mesh_tasks(cmd_buffer, info, info->count, false);
-      info->stride = 16;
+
+      if (!radv_before_taskmesh_draw(cmd_buffer, &batch, NULL, false))
+         return;
+
+      if (has_task) {
+         radv_xclipse_emit_task_draw(cmd_buffer, &batch, 0, 0, 0, base);
+      } else {
+         const struct radv_cmd_state *state = &cmd_buffer->state;
+         const uint32_t draw_id_loc = state->vtx_base_sgpr + 8;
+
+         if (base && state->uses_drawid) {
+            struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+            struct radv_cmd_stream *cs = cmd_buffer->cs;
+            for (uint32_t i = 0; i < batch.count; i++) {
+               radeon_check_space(device->ws, cs->b, 3);
+               radeon_begin(cs);
+               radeon_set_sh_reg(draw_id_loc, base + i);
+               radeon_end();
+               radv_xclipse_emit_mesh_draw_indirect(cmd_buffer, batch.indirect_va + i * 16, 1, 0, 0);
+            }
+         } else {
+            const uint32_t reg = state->uses_drawid ? (draw_id_loc - SI_SH_REG_OFFSET) >> 2 : 0;
+            radv_xclipse_emit_mesh_draw_indirect(cmd_buffer, batch.indirect_va, batch.count, 0, reg);
+         }
+      }
+
+      radv_after_draw(cmd_buffer);
+      base += batch.count;
    }
-
-   if (!info->indirect_va)
-      return;
-
-   if (!radv_before_taskmesh_draw(cmd_buffer, info, NULL, false))
-      return;
-
-   if (has_task) {
-      radv_xclipse_emit_task_draw(cmd_buffer, info, 0, 0, 0);
-   } else {
-      const struct radv_cmd_state *state = &cmd_buffer->state;
-      uint32_t draw_index_reg = 0;
-
-      if (state->uses_drawid)
-         draw_index_reg = (state->vtx_base_sgpr + 8 - SI_SH_REG_OFFSET) >> 2;
-
-      radv_xclipse_emit_mesh_draw_indirect(cmd_buffer, info->indirect_va, info->count, info->count_va,
-                                           draw_index_reg);
-   }
-
-   radv_after_draw(cmd_buffer);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -16238,7 +16246,7 @@ radv_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer, uint32_t x, uint32_t y, 
       return;
 
    if (radv_device_physical(device)->xclipse_taskmesh_emul && radv_cmdbuf_has_stage(cmd_buffer, MESA_SHADER_TASK)) {
-      radv_xclipse_emit_task_draw(cmd_buffer, &info, x, y, z);
+      radv_xclipse_emit_task_draw(cmd_buffer, &info, x, y, z, 0);
    } else if (radv_cmdbuf_has_stage(cmd_buffer, MESA_SHADER_TASK)) {
       radv_emit_direct_taskmesh_draw_packets(device, &cmd_buffer->state, cs, cmd_buffer->gang.cs, x, y, z);
    } else {

@@ -1753,10 +1753,12 @@ radv_meta_nir_build_xclipse_mesh_tasks_cs(void)
    nir_def *max_count = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 28, .range = 4);
    nir_def *task = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 32, .range = 4);
 
+   nir_def *draw_base = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 36, .range = 4);
    nir_def *count_mem;
    nir_push_if(&b, nir_ine_imm(&b, count_addr, 0));
    {
-      count_mem = nir_umin(&b, nir_build_load_global(&b, 1, 32, count_addr, .align_mul = 4), max_count);
+      nir_def *total = nir_build_load_global(&b, 1, 32, count_addr, .align_mul = 4);
+      count_mem = nir_umin(&b, nir_usub_sat(&b, total, draw_base), max_count);
    }
    nir_pop_if(&b, NULL);
    nir_def *count = nir_if_phi(&b, count_mem, max_count);
@@ -1766,7 +1768,7 @@ radv_meta_nir_build_xclipse_mesh_tasks_cs(void)
    nir_def *grid_mem;
    nir_push_if(&b, nir_ult(&b, id, count));
    {
-      grid_mem = nir_build_load_global(&b, 3, 32, nir_iadd(&b, src_addr, nir_u2u64(&b, nir_imul(&b, id, stride))),
+      grid_mem = nir_build_load_global(&b, 3, 32, nir_iadd(&b, src_addr, nir_umul_2x32_64(&b, id, stride)),
                                        .align_mul = 4);
    }
    nir_pop_if(&b, NULL);
