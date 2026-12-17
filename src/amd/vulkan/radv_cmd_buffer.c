@@ -16008,11 +16008,33 @@ radv_xclipse_emit_task_state(struct radv_cmd_buffer *cmd_buffer)
    }
 }
 
+/* Cover a contiguous range of flattened task IDs with a rectangular dispatch.
+ * Use whole planes where possible, then whole rows, otherwise part of one row.
+ * The shader still receives the full grid, not the tile dimensions. */
+static uint32_t
+radv_xclipse_task_tile(const uint32_t grid[3], uint32_t capacity, uint32_t first,
+                       uint32_t start[3], uint32_t end[3])
+{
+   const uint32_t plane = grid[0] * grid[1];
+   const uint32_t total = plane * grid[2];
+   assert(capacity && first < total);
+
+   start[0] = first % grid[0];
+   start[1] = first / grid[0] % grid[1];
+   start[2] = first / plane;
+   const unsigned axis = plane <= capacity ? 2 : grid[0] <= capacity ? 1 : 0;
+   const uint32_t unit = axis == 2 ? plane : axis == 1 ? grid[0] : 1;
+   for (unsigned i = 0; i < 3; i++)
+      end[i] = i < axis ? grid[i] : start[i] + 1;
+   end[axis] = MIN2(grid[axis], start[axis] + capacity / unit);
+   return (end[axis] - start[axis]) * unit;
+}
+
 /* One task dispatch followed by the mesh draws it produced. indirect_va != 0 reads the grid from
- * memory. Ring entries [0, n) are used, counted from the workgroup 'first' along x. */
-static void
+ * memory. Ring entries [0, n) are used, counted from the linear workgroup 'first'. */
+static uint32_t
 radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const uint32_t grid[3], uint32_t first,
-                                     uint32_t n, uint64_t indirect_va, uint32_t draw_id)
+                                     uint64_t indirect_va, uint32_t draw_id)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
@@ -16028,6 +16050,9 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
    struct radv_cmd_stream *cs = cmd_buffer->cs;
    uint32_t initiator = device->dispatch_initiator | S_00B800_CS_W32_EN(task_shader->info.wave_size == 32);
 
+   uint32_t start[3], end[3];
+   const uint32_t n = indirect_va ? 0 : radv_xclipse_task_tile(grid, max_entries, first, start, end);
+
    /* Mesh shaders of an earlier draw may still read the payload ring. */
    cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS;
    radv_emit_cache_flush(cmd_buffer, false);
@@ -16037,7 +16062,7 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
    {
       radeon_begin(cs);
       if (ring_entry_loc)
-         radeon_set_sh_reg(ring_entry_loc, 0u - first);
+         radeon_set_sh_reg(ring_entry_loc, (0u - first) & max_entries);
       if (draw_id_loc)
          radeon_set_sh_reg(draw_id_loc, draw_id);
       radeon_end();
@@ -16074,17 +16099,17 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
 
       if (first) {
          radeon_set_sh_reg_seq(R_00B810_COMPUTE_START_X, 3);
-         radeon_emit(first);
-         radeon_emit(0);
-         radeon_emit(0);
+         radeon_emit(start[0]);
+         radeon_emit(start[1]);
+         radeon_emit(start[2]);
       } else {
          initiator |= S_00B800_FORCE_START_AT_000(1);
       }
 
       radeon_emit(PKT3(PKT3_DISPATCH_DIRECT, 3, 0) | PKT3_SHADER_TYPE_S(1));
-      radeon_emit(grid[1] == 1 && grid[2] == 1 ? first + n : grid[0]);
-      radeon_emit(grid[1]);
-      radeon_emit(grid[2]);
+      radeon_emit(end[0]);
+      radeon_emit(end[1]);
+      radeon_emit(end[2]);
       radeon_emit(initiator);
       radeon_end();
    }
@@ -16111,28 +16136,24 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
    /* The pre-task wait can mark graphics idle after radv_before_taskmesh_draw.
     * Either consumer starts new work that may still read the payload on the next pass. */
    cmd_buffer->state.ps_idle = false;
+   return n;
 }
 
 static void
 radv_xclipse_emit_task_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info, uint32_t x,
                             uint32_t y, uint32_t z)
 {
-   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
-   const struct radv_physical_device *pdev = radv_device_physical(device);
-   const uint32_t max_entries = pdev->task_info.num_entries - 1;
    const uint32_t grid[3] = {x, y, z};
 
    radv_xclipse_emit_task_state(cmd_buffer);
 
    if (info->indirect_va) {
       for (uint32_t i = 0; i < info->count; i++)
-         radv_xclipse_emit_task_dispatch_draw(cmd_buffer, grid, 0, 0, info->indirect_va + (uint64_t)i * info->stride, i);
-   } else if (y == 1 && z == 1) {
-      /* More workgroups than ring entries: several passes along x. */
-      for (uint32_t first = 0; first < x; first += max_entries)
-         radv_xclipse_emit_task_dispatch_draw(cmd_buffer, grid, first, MIN2(x - first, max_entries), 0, 0);
+         radv_xclipse_emit_task_dispatch_draw(cmd_buffer, grid, 0, info->indirect_va + (uint64_t)i * info->stride, i);
    } else {
-      radv_xclipse_emit_task_dispatch_draw(cmd_buffer, grid, 0, MIN2(x * y * z, max_entries), 0, 0);
+      const uint32_t total = x * y * z;
+      for (uint32_t first = 0; first < total;)
+         first += radv_xclipse_emit_task_dispatch_draw(cmd_buffer, grid, first, 0, 0);
    }
 
    /* The compute registers now hold the task shader. */
