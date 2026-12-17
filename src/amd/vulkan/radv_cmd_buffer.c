@@ -15904,15 +15904,8 @@ radv_x940_emit_mesh_records(struct radv_cmd_buffer *cmd_buffer, uint64_t data_va
 
    radv_invalidate_vertex_draw_state(cmd_buffer);
 
-   /* The draw counts below are read from the records the task shader has just written. */
-   radeon_check_space(device->ws, cs->b, 2);
-   {
-      radeon_begin(cs);
-      radeon_emit(PKT3(PKT3_PFP_SYNC_ME, 0, 0));
-      radeon_emit(0);
-      radeon_end();
-   }
-
+   /* The producer's CS wait and PFP-engine ACQUIRE_MEM already order both
+    * the per-record count and the indirect arguments on GFX10.3. */
    for (uint32_t i = 0; i < count; i++) {
       const uint64_t rec = data_va + (uint64_t)i * AC_TASK_DRAW_ENTRY_BYTES;
       const uint64_t flag = rec + 4;
