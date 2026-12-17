@@ -1761,6 +1761,8 @@ radv_meta_nir_build_xclipse_mesh_tasks_cs(void)
    nir_pop_if(&b, NULL);
    nir_def *count = nir_if_phi(&b, count_mem, max_count);
 
+   /* Define the fallback before the branch so it dominates the else edge. */
+   nir_def *zero_grid = nir_imm_zero(&b, 3, 32);
    nir_def *grid_mem;
    nir_push_if(&b, nir_ult(&b, id, count));
    {
@@ -1768,7 +1770,7 @@ radv_meta_nir_build_xclipse_mesh_tasks_cs(void)
                                        .align_mul = 4);
    }
    nir_pop_if(&b, NULL);
-   nir_def *grid = nir_if_phi(&b, grid_mem, nir_imm_zero(&b, 3, 32));
+   nir_def *grid = nir_if_phi(&b, grid_mem, zero_grid);
 
    nir_def *x = nir_channel(&b, grid, 0);
    nir_def *y = nir_channel(&b, grid, 1);
