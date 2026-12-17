@@ -16107,6 +16107,10 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
    else
       radv_xclipse_emit_mesh_draw_indirect(cmd_buffer, draw_ring_va, indirect_va ? max_entries : n,
                                            indirect_va ? count_va : 0, ring_entry_reg);
+
+   /* The pre-task wait can mark graphics idle after radv_before_taskmesh_draw.
+    * Either consumer starts new work that may still read the payload on the next pass. */
+   cmd_buffer->state.ps_idle = false;
 }
 
 static void
