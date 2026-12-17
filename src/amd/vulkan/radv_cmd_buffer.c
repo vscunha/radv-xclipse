@@ -15858,6 +15858,90 @@ radv_xclipse_emit_mesh_draw_indirect(struct radv_cmd_buffer *cmd_buffer, uint64_
    cmd_buffer->state.uses_draw_indirect = true;
 }
 
+/* Xclipse 940: consecutive mesh draws of one task-fed draw wedge the gfx pipe.
+ *
+ * Seen in a Switch emulator: a direct task draw of 7 records stalled the GPU inside the
+ * DRAW_INDIRECT_MULTI over its records. The CP had issued the draw, the end-of-pipe event of the first
+ * record never arrived and GE, SPI, PA, SC, DB and CB stayed busy with constant status registers until
+ * the kernel reset the ring (about every 5.6 s, no VM fault). Drawing the records one at a time and
+ * putting, between consecutive records:
+ *  - PFP_SYNC_ME alone: still hangs (on the 19th such draw);
+ *  - VS_PARTIAL_FLUSH (+ PFP_SYNC_ME): clean over 708 draws, two launches;
+ *  - VGT_FLUSH alone, no wave wait: clean over 1631 draws (250 s of mesh rendering).
+ * The record's mesh waves do not have to finish; the GE has to be flushed before the next draw starts.
+ * This is the third Xclipse hang of this shape: consecutive NGG culling draws (radv_before_draw) and the
+ * NGG GS multiview multi-draw (radv_xclipse_multi_draw_needs_vgt_flush) need the same VGT_FLUSH. A
+ * multi-draw packet cannot carry one, so the records become separate draws.
+ *
+ * The draw count of each record is its instance count, which the task shader writes as 0 for a record
+ * without mesh workgroups (xclipse_record_flag): an empty record is not handed to the CP as a draw.
+ * Indirect task draws keep the single multi-draw: their record count is only known on the GPU. */
+static bool
+radv_x940_mesh_records_split(const struct radv_cmd_buffer *cmd_buffer, uint32_t count, uint64_t count_va)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(radv_cmd_buffer_device(cmd_buffer));
+
+   return pdev->x940_mesh_vgt_flush && !count_va && count >= 2 && !cmd_buffer->state.render.view_mask;
+}
+
+static void
+radv_x940_emit_mesh_records(struct radv_cmd_buffer *cmd_buffer, uint64_t data_va, uint32_t count,
+                            uint32_t ring_entry_reg)
+{
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const bool predicating = cmd_buffer->state.cond_render.enabled;
+   const uint32_t base_reg = cmd_buffer->state.vtx_base_sgpr;
+   const uint32_t vertex_offset_reg = (base_reg - SI_SH_REG_OFFSET) >> 2;
+   const uint32_t ring_entry_loc = ring_entry_reg ? SI_SH_REG_OFFSET + ring_entry_reg * 4 : 0;
+   struct radv_cmd_stream *cs = cmd_buffer->cs;
+   static bool reported;
+
+   assert(base_reg);
+   if (!p_atomic_xchg(&reported, true))
+      fprintf(stderr, "radv/x940: task-fed mesh records drawn one at a time, VGT_FLUSH between (first n=%u)\n",
+              count);
+
+   radv_invalidate_vertex_draw_state(cmd_buffer);
+
+   /* The draw counts below are read from the records the task shader has just written. */
+   radeon_check_space(device->ws, cs->b, 2);
+   {
+      radeon_begin(cs);
+      radeon_emit(PKT3(PKT3_PFP_SYNC_ME, 0, 0));
+      radeon_emit(0);
+      radeon_end();
+   }
+
+   for (uint32_t i = 0; i < count; i++) {
+      const uint64_t rec = data_va + (uint64_t)i * AC_TASK_DRAW_ENTRY_BYTES;
+      const uint64_t flag = rec + 4;
+
+      radeon_check_space(device->ws, cs->b, 24);
+      radeon_begin(cs);
+      if (i)
+         radeon_event_write(V_028A90_VGT_FLUSH);
+      if (ring_entry_loc)
+         radeon_set_sh_reg(ring_entry_loc, i);
+      radeon_emit(PKT3(PKT3_SET_BASE, 2, 0));
+      radeon_emit(1);
+      radeon_emit(rec);
+      radeon_emit(rec >> 32);
+      radeon_emit(PKT3(PKT3_DRAW_INDIRECT_MULTI, 8, predicating));
+      radeon_emit(0);
+      radeon_emit(vertex_offset_reg);
+      radeon_emit(vertex_offset_reg + 1);
+      radeon_emit(S_2C4_COUNT_INDIRECT_ENABLE(1));
+      radeon_emit(1);
+      radeon_emit(flag);
+      radeon_emit(flag >> 32);
+      radeon_emit(AC_TASK_DRAW_ENTRY_BYTES);
+      radeon_emit(V_0287F0_DI_SRC_SEL_AUTO_INDEX);
+      radeon_end();
+   }
+
+   cmd_buffer->state.uses_draw_indirect = true;
+}
+
 /* Convert the application's commands. Returns the address of the 16-byte records. */
 static uint64_t
 radv_xclipse_convert_draw_mesh_tasks(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info,
@@ -16017,9 +16101,12 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
       radeon_end();
    }
 
-   radv_xclipse_emit_mesh_draw_indirect(cmd_buffer, draw_ring_va, indirect_va ? max_entries : n,
-                                        indirect_va ? count_va : 0,
-                                        radv_get_user_sgpr(mesh_shader, AC_UD_TASK_RING_ENTRY));
+   const uint32_t ring_entry_reg = radv_get_user_sgpr(mesh_shader, AC_UD_TASK_RING_ENTRY);
+   if (radv_x940_mesh_records_split(cmd_buffer, indirect_va ? max_entries : n, indirect_va ? count_va : 0))
+      radv_x940_emit_mesh_records(cmd_buffer, draw_ring_va, n, ring_entry_reg);
+   else
+      radv_xclipse_emit_mesh_draw_indirect(cmd_buffer, draw_ring_va, indirect_va ? max_entries : n,
+                                           indirect_va ? count_va : 0, ring_entry_reg);
 }
 
 static void
