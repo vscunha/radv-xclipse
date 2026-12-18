@@ -546,7 +546,7 @@ radv_compute_copy_memory_to_image_indirect(struct radv_cmd_buffer *cmd_buffer,
 void
 radv_xclipse_convert_mesh_tasks(struct radv_cmd_buffer *cmd_buffer, uint64_t src_va, uint32_t stride,
                                 uint64_t count_va, uint32_t max_count, bool task, uint64_t dst_va,
-                                uint32_t draw_base)
+                                uint32_t draw_base, uint32_t tile_count)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    enum radv_meta_object_key_type key = RADV_META_OBJECT_KEY_XCLIPSE_MESH_TASKS_CS;
@@ -597,12 +597,12 @@ radv_xclipse_convert_mesh_tasks(struct radv_cmd_buffer *cmd_buffer, uint64_t src
    radv_meta_bind_compute_pipeline(cmd_buffer, pipeline);
 
    const uint32_t constants[10] = {
-      src_va, src_va >> 32, dst_va, dst_va >> 32, count_va, count_va >> 32, stride, max_count, task, draw_base,
+      src_va, src_va >> 32, dst_va, dst_va >> 32, count_va, count_va >> 32, stride, max_count, tile_count ? 2 : task, draw_base,
    };
 
    radv_meta_push_constants(cmd_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), constants);
 
-   radv_unaligned_dispatch(cmd_buffer, max_count, 1, 1);
+   radv_unaligned_dispatch(cmd_buffer, tile_count ? tile_count : max_count, 1, 1);
 
    radv_meta_end(cmd_buffer);
 
