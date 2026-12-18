@@ -602,6 +602,11 @@ radv_xclipse_convert_mesh_tasks(struct radv_cmd_buffer *cmd_buffer, uint64_t src
 
    radv_meta_push_constants(cmd_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), constants);
 
+   /* INDIRECT_COMMAND_READ normally targets the CP. Here a shader reads the
+    * arguments and optional count, so invalidate its scalar and vector caches
+    * before conversion, not just when publishing the result to the CP.
+    */
+   cmd_buffer->state.flush_bits |= AC_BARRIER_INV_SMEM | AC_BARRIER_INV_VMEM;
    radv_unaligned_dispatch(cmd_buffer, tile_count ? tile_count : max_count, 1, 1);
 
    radv_meta_end(cmd_buffer);
